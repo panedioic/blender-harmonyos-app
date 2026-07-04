@@ -9,9 +9,11 @@
 #include <thread>
 #include <atomic>
 #include <vector>
+#include <mutex>
+#include <unordered_map>
 
 #undef  LOG_TAG
-#define LOG_TAG "BlenderHost"
+#define LOG_TAG "BlenderOHOS_NAPI"
 #define LOGI(f,...) OH_LOG_INFO (LOG_APP, f, ##__VA_ARGS__)
 #define LOGE(f,...) OH_LOG_ERROR(LOG_APP, f, ##__VA_ARGS__)
 
@@ -24,6 +26,12 @@ typedef void (*FnSetNativeWindow)(void*, uint32_t, uint32_t);
 typedef void (*FnOnPointerEvent)(int kind, int button, float x, float y);
 typedef void (*FnOnSurfaceResize)(uint32_t, uint32_t);
 typedef void (*FnOnKeyEvent)(int action, int keyCode, int metaState);
+typedef void (*FnSetSubWindowHooks)(void (*)(int, int, int, const char *), void (*)(int)); 
+typedef void (*FnOnSubSurfaceReady)(int, void *, uint32_t, uint32_t); 
+typedef void (*FnOnSubClosed)(int); 
+typedef void (*FnOnPointerW)(int, int, int, float, float); 
+typedef void (*FnOnKeyW)(int, int, int, int); 
+typedef void (*FnOnResizeW)(int, uint32_t, uint32_t); 
 
 struct BlenderAPI {
     void*             handle          = nullptr;
@@ -36,6 +44,15 @@ struct BlenderAPI {
     FnOnSurfaceResize OnSurfaceResize = nullptr;
     FnOnKeyEvent      OnKeyEvent      = nullptr;
 } g_blender;
+
+struct BlenderAPI2 { 
+  FnSetSubWindowHooks SetSubWindowHooks = nullptr; 
+  FnOnSubSurfaceReady OnSubSurfaceReady = nullptr; 
+  FnOnSubClosed       OnSubClosed       = nullptr; 
+  FnOnPointerW        OnPointerW        = nullptr; 
+  FnOnKeyW            OnKeyW            = nullptr; 
+  FnOnResizeW         OnResizeW         = nullptr; 
+} g_blender2;
 
 static bool LoadBlenderByOrder() {
     LOGI("========== dlopen (Vulkan build) ==========");
@@ -90,6 +107,19 @@ static bool LoadBlenderByOrder() {
     SYM(OnSurfaceResize, FnOnSurfaceResize, "Blender_OnSurfaceResize");
     SYM(OnKeyEvent,      FnOnKeyEvent,      "Blender_OnKeyEvent");
     #undef SYM
+    
+    #define SYM2(x, T, n) do { \
+        g_blender2.x = (T)dlsym(g_blender.handle, n); \
+        if (!g_blender2.x) LOGE("dlsym %{public}s FAIL", n); \
+        else LOGI("dlsym OK: %{public}s", n); } while(0)
+    
+    SYM2(SetSubWindowHooks, FnSetSubWindowHooks, "Blender_SetSubWindowHooks");
+    SYM2(OnSubSurfaceReady, FnOnSubSurfaceReady, "Blender_OnSubWindowSurfaceReady");
+    SYM2(OnSubClosed,       FnOnSubClosed,       "Blender_OnSubWindowClosed");
+    SYM2(OnPointerW,        FnOnPointerW,        "Blender_OnPointerEventW");
+    SYM2(OnKeyW,            FnOnKeyW,            "Blender_OnKeyEventW");
+    SYM2(OnResizeW,         FnOnResizeW,         "Blender_OnSurfaceResizeW");
+    #undef SYM2
     return true;
 }
 
@@ -101,6 +131,10 @@ struct RenderCtx {
     std::atomic<bool> running{false};
     std::atomic<bool> inited {false};
 } g_rc;
+
+// --
+static std::atomic<bool> g_hooks_installed{false};
+static void try_install_subwindow_hooks(const char *from);
 
 // ──────── datafiles 就绪信号 ──────────────────────────────
 static std::atomic<bool> g_datafiles_ready{false};
@@ -187,6 +221,8 @@ static void RenderThreadMain() {
     LOGI("Blender_Init returned %{public}d", ret);
     g_rc.inited = (ret == 0);
 
+    try_install_subwindow_hooks("RenderThreadMain");
+
     while (g_rc.running.load()) {
         if (g_rc.inited && g_blender.IsRun()) {
             /* 手动调用 Step，Vulkan 渲染到你的 OHNativeWindow */
@@ -202,41 +238,8 @@ static void RenderThreadMain() {
 }
 
 // ─────────────── XComponent 回调 ───────────────
-static void OnSurfaceCreatedCB(OH_NativeXComponent* comp, void* window) {
-    LOGI("OnSurfaceCreatedCB");
-    uint64_t w = 0, h = 0;
-    OH_NativeXComponent_GetXComponentSize(comp, window, &w, &h);
-    g_rc.win = (OHNativeWindow*)window;
-    g_rc.w   = (uint32_t)w;
-    g_rc.h   = (uint32_t)h;
-    LOGI("Surface size: %{public}llux%{public}llu",
-         (unsigned long long)w, (unsigned long long)h);
 
-    if (!g_blender.handle && !LoadBlenderByOrder()) return;
-
-    g_rc.running = true;
-    g_renderThread = std::thread(RenderThreadMain);
-}
-
-static void OnSurfaceChangedCB(OH_NativeXComponent* comp, void* window) {
-    uint64_t w = 0, h = 0;
-    OH_NativeXComponent_GetXComponentSize(comp, window, &w, &h);
-    LOGI("OnSurfaceChangedCB %{public}llux%{public}llu",
-         (unsigned long long)w, (unsigned long long)h);
-    /* 只更新本地缓存；真正的 resize dispatch 到渲染线程 */
-    g_rc.w = (uint32_t)w;
-    g_rc.h = (uint32_t)h;
-    if (g_blender.OnSurfaceResize) {
-        g_blender.OnSurfaceResize((uint32_t)w, (uint32_t)h);
-    }
-}
-
-static void OnSurfaceDestroyedCB(OH_NativeXComponent*, void*) {
-    LOGI("OnSurfaceDestroyedCB");
-    g_rc.running = false;
-    if (g_renderThread.joinable()) g_renderThread.join();
-    g_rc.win = nullptr;
-}// ─────────────── XComponent 输入回调 ───────────────
+// ─────────────── XComponent 输入回调 ───────────────
 
 /* kind 编码与 libblender.so 中 Blender_OnPointerEvent 约定一致 */
 enum : int {
@@ -248,69 +251,6 @@ enum : int {
     PTR_TOUCH_UP     = 12,
     PTR_TOUCH_CANCEL = 13,
 };
-
-static void DispatchTouchEventCB(OH_NativeXComponent* comp, void* window) {
-    if (!g_blender.OnPointerEvent) return;
-
-    OH_NativeXComponent_TouchEvent ev{};
-    if (OH_NativeXComponent_GetTouchEvent(comp, window, &ev) != 0) return;
-    
-    /* ★ 过滤鼠标合成的触摸事件
-     * OHOS 给鼠标合成触摸分配的 id 通常是 1001+，
-     * 真实手指 id 从 0 开始，多指也不会超过 10。
-     * 用阈值过滤比依赖 GetTouchPointToolType 更可靠。 */
-    if (ev.id >= 100) {
-        return;
-    }
-    
-    int kind = -1;
-    switch (ev.type) {
-        case OH_NATIVEXCOMPONENT_DOWN:   kind = PTR_TOUCH_DOWN;   break;
-        case OH_NATIVEXCOMPONENT_UP:     kind = PTR_TOUCH_UP;     break;
-        case OH_NATIVEXCOMPONENT_MOVE:   kind = PTR_TOUCH_MOVE;   break;
-        case OH_NATIVEXCOMPONENT_CANCEL: kind = PTR_TOUCH_CANCEL; break;
-        default: return;
-    }
-    LOGI("[DispatchTouchEventCB] action=%{public}d button=%{public}d xy=(%{public}.1f,%{public}.1f)",
-         kind, ev.id, ev.x, ev.y);
-    /* ev.id 是本次事件所属触控点的 id，ev.x/ev.y 是该点坐标（组件局部） */
-    g_blender.OnPointerEvent(kind, ev.id, ev.x, ev.y);
-}
-
-static void OnMouseEventCB(OH_NativeXComponent* comp, void* window) {
-    if (!g_blender.OnPointerEvent) return;
-    
-    
-    OH_NativeXComponent_MouseEvent mouseEvent;
-    OH_NativeXComponent_GetMouseEvent(comp, window, &mouseEvent);
-
-    OH_NativeXComponent_MouseEvent ev{};
-    if (OH_NativeXComponent_GetMouseEvent(comp, window, &ev) != 0) return;
-
-    int btn = 0;
-    switch (ev.button) {
-        case OH_NATIVEXCOMPONENT_LEFT_BUTTON:   btn = 0; break;
-        case OH_NATIVEXCOMPONENT_MIDDLE_BUTTON: btn = 1; break;
-        case OH_NATIVEXCOMPONENT_RIGHT_BUTTON:  btn = 2; break;
-        default: btn = 0; break;   /* move 事件通常是 NONE_BUTTON */
-    }
-
-    int kind = -1;
-    switch (ev.action) {
-        case OH_NATIVEXCOMPONENT_MOUSE_MOVE:    kind = PTR_MOUSE_MOVE; break;
-        case OH_NATIVEXCOMPONENT_MOUSE_PRESS:   kind = PTR_MOUSE_DOWN; break;
-        case OH_NATIVEXCOMPONENT_MOUSE_RELEASE: kind = PTR_MOUSE_UP;   break;
-        default: return;
-    }
-    
-    LOGI("[OnMouseEventCB] action=%{public}d button=%{public}d xy=(%{public}.1f,%{public}.1f)",
-         kind, btn, ev.x, ev.y);
-    g_blender.OnPointerEvent(kind, btn, ev.x, ev.y);
-}
-
-static void OnHoverEventCB(OH_NativeXComponent*, bool /*isHover*/) {
-    /* 目前不关心 hover 进入/离开。后面需要 cursor enter/leave 再接。 */
-}
 
 static napi_value SendKeyEvent(napi_env env, napi_callback_info info) {
     size_t argc = 3;
@@ -328,15 +268,208 @@ static napi_value SendKeyEvent(napi_env env, napi_callback_info info) {
     return nullptr;
 }
 
-static OH_NativeXComponent_MouseEvent_Callback g_mouseCbk = {
-    .DispatchMouseEvent = OnMouseEventCB,
-    .DispatchHoverEvent = OnHoverEventCB,
+static napi_value SendKeyEventW(napi_env env, napi_callback_info info)
+{
+  size_t argc = 4;
+  napi_value argv[4];
+  napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+
+  int32_t window_id = 0, action = 0, keyCode = 0, metaState = 0;
+  napi_get_value_int32(env, argv[0], &window_id);
+  napi_get_value_int32(env, argv[1], &action);
+  napi_get_value_int32(env, argv[2], &keyCode);
+  napi_get_value_int32(env, argv[3], &metaState);
+
+  if (g_blender2.OnKeyW) {
+    g_blender2.OnKeyW(window_id, action, keyCode, metaState);
+  }
+  return nullptr;
+}
+
+struct XCompRegistry {
+  std::mutex m;
+  /* comp 指针 → id */
+  std::unordered_map<OH_NativeXComponent *, int> comp_to_id;
+} g_xreg;
+
+static int xcomp_id_of(OH_NativeXComponent *c)
+{
+  std::lock_guard<std::mutex> lk(g_xreg.m);
+  auto it = g_xreg.comp_to_id.find(c);
+  return (it == g_xreg.comp_to_id.end()) ? 0 : it->second;
+}
+static void xcomp_bind(OH_NativeXComponent *c, int id)
+{
+  std::lock_guard<std::mutex> lk(g_xreg.m);
+  g_xreg.comp_to_id[c] = id;
+}
+static void xcomp_unbind(OH_NativeXComponent *c)
+{
+  std::lock_guard<std::mutex> lk(g_xreg.m);
+  g_xreg.comp_to_id.erase(c);
+}
+
+static void OnAnySurfaceCreated(OH_NativeXComponent *comp, void *window)
+{
+  uint64_t w = 0, h = 0;
+  OH_NativeXComponent_GetXComponentSize(comp, window, &w, &h);
+  int id = xcomp_id_of(comp);
+  LOGI("[XComp] surfaceCreated id=%{public}d nw=%{public}p %{public}llux%{public}llu",
+       id, window, (unsigned long long)w, (unsigned long long)h);
+
+  if (id == 0) {
+    /* 主窗口: 走原有渲染线程启动 */
+    g_rc.win = (OHNativeWindow *)window;
+    g_rc.w = (uint32_t)w; g_rc.h = (uint32_t)h;
+    if (!g_blender.handle && !LoadBlenderByOrder()) return;
+    g_rc.running = true;
+    g_renderThread = std::thread(RenderThreadMain);
+  } else {
+    /* 子窗口: 回传 surface,唤醒 Blender 主线程 */
+    if (g_blender2.OnSubSurfaceReady) {
+      g_blender2.OnSubSurfaceReady(id, window, (uint32_t)w, (uint32_t)h);
+    }
+  }
+}
+
+static void OnAnySurfaceChanged(OH_NativeXComponent *comp, void *window)
+{
+  uint64_t w = 0, h = 0;
+  OH_NativeXComponent_GetXComponentSize(comp, window, &w, &h);
+  int id = xcomp_id_of(comp);
+  if (g_blender2.OnResizeW) g_blender2.OnResizeW(id, (uint32_t)w, (uint32_t)h);
+}
+
+static void OnAnySurfaceDestroyed(OH_NativeXComponent *comp, void * /*window*/)
+{
+  int id = xcomp_id_of(comp);
+  LOGI("[XComp] surfaceDestroyed id=%{public}d", id);
+  if (id == 0) {
+    g_rc.running = false;
+    if (g_renderThread.joinable()) g_renderThread.join();
+    g_rc.win = nullptr;
+  } else {
+    if (g_blender2.OnSubClosed) g_blender2.OnSubClosed(id);
+  }
+  xcomp_unbind(comp);
+}
+
+static void DispatchAnyTouch(OH_NativeXComponent *comp, void *window)
+{
+  if (!g_blender2.OnPointerW) return;
+  OH_NativeXComponent_TouchEvent ev{};
+  if (OH_NativeXComponent_GetTouchEvent(comp, window, &ev) != 0) return;
+  if (ev.id >= 100) return;
+  int kind = -1;
+  switch (ev.type) {
+    case OH_NATIVEXCOMPONENT_DOWN:   kind = 10; break;
+    case OH_NATIVEXCOMPONENT_UP:     kind = 12; break;
+    case OH_NATIVEXCOMPONENT_MOVE:   kind = 11; break;
+    case OH_NATIVEXCOMPONENT_CANCEL: kind = 13; break;
+    default: return;
+  }
+  int id = xcomp_id_of(comp);
+  g_blender2.OnPointerW(id, kind, ev.id, ev.x, ev.y);
+}
+
+static void OnAnyMouse(OH_NativeXComponent *comp, void *window)
+{
+  if (!g_blender2.OnPointerW) return;
+  OH_NativeXComponent_MouseEvent ev{};
+  if (OH_NativeXComponent_GetMouseEvent(comp, window, &ev) != 0) return;
+  int btn = 0;
+  switch (ev.button) {
+    case OH_NATIVEXCOMPONENT_LEFT_BUTTON:   btn = 0; break;
+    case OH_NATIVEXCOMPONENT_MIDDLE_BUTTON: btn = 1; break;
+    case OH_NATIVEXCOMPONENT_RIGHT_BUTTON:  btn = 2; break;
+    default: btn = 0; break;
+  }
+  int kind = -1;
+  switch (ev.action) {
+    case OH_NATIVEXCOMPONENT_MOUSE_MOVE:    kind = 0; break;
+    case OH_NATIVEXCOMPONENT_MOUSE_PRESS:   kind = 1; break;
+    case OH_NATIVEXCOMPONENT_MOUSE_RELEASE: kind = 2; break;
+    default: return;
+  }
+  int id = xcomp_id_of(comp);
+  g_blender2.OnPointerW(id, kind, btn, ev.x, ev.y);
+}
+static void OnAnyHover(OH_NativeXComponent *, bool) {}
+
+static OH_NativeXComponent_Callback g_common_cbk = {
+    OnAnySurfaceCreated, OnAnySurfaceChanged,
+    OnAnySurfaceDestroyed, DispatchAnyTouch};
+static OH_NativeXComponent_MouseEvent_Callback g_common_mouse_cbk = {
+    OnAnyMouse, OnAnyHover};
+
+struct SubWinReq {
+  enum Kind { kCreate, kDestroy } kind;
+  int id;
+  int w, h;
+  std::string title;
 };
 
-static OH_NativeXComponent_Callback g_cbk = {
-    OnSurfaceCreatedCB, OnSurfaceChangedCB,
-    OnSurfaceDestroyedCB, DispatchTouchEventCB
-};
+static napi_threadsafe_function g_tsfn = nullptr;
+/* 由 ArkTS 侧提供的 JS 回调: (kind:number, id:number, w:number, h:number, title:string) */
+
+static void call_js_from_tsfn(napi_env env, napi_value js_cb, void *, void *data)
+{
+  auto *req = static_cast<SubWinReq *>(data);
+  LOGI("[napi] call_js_from_tsfn kind=%{public}d id=%{public}d", req->kind, req->id);
+  if (env && js_cb) {
+    napi_value undefined, argv[5];
+    napi_get_undefined(env, &undefined);
+    napi_create_int32(env, req->kind, &argv[0]);
+    napi_create_int32(env, req->id,   &argv[1]);
+    napi_create_int32(env, req->w,    &argv[2]);
+    napi_create_int32(env, req->h,    &argv[3]);
+    napi_create_string_utf8(env, req->title.c_str(), NAPI_AUTO_LENGTH, &argv[4]);
+    napi_call_function(env, undefined, js_cb, 5, argv, nullptr);
+  } else {
+    LOGE("[napi] call_js_from_tsfn: env or js_cb is null");
+  }
+  delete req;
+}
+
+/* Blender 主线程会调这两个 hook: */
+static void host_request_create(int id, int w, int h, const char *title)
+{
+  LOGI("[napi] host_request_create id=%{public}d w=%{public}d h=%{public}d title=%{public}s g_tsfn=%{public}p",
+       id, w, h, title ? title : "(null)", (void*)g_tsfn);
+  if (!g_tsfn) { LOGE("[napi] g_tsfn is NULL, drop request"); return; }
+  auto *req = new SubWinReq{SubWinReq::kCreate, id, w, h, title ? title : ""};
+  napi_status s = napi_call_threadsafe_function(g_tsfn, req, napi_tsfn_blocking);
+  LOGI("[napi] napi_call_threadsafe_function returned %{public}d", (int)s);
+}
+static void host_request_destroy(int id)
+{
+  LOGI("[napi] host_request_destroy id=%{public}d g_tsfn=%{public}p",
+       id, (void*)g_tsfn);
+  if (!g_tsfn) { LOGE("[napi] g_tsfn is NULL, drop destroy"); return; }
+  auto *req = new SubWinReq{SubWinReq::kDestroy, id, 0, 0, ""};
+  napi_call_threadsafe_function(g_tsfn, req, napi_tsfn_blocking);
+}
+
+static void try_install_subwindow_hooks(const char *from)
+{
+  if (g_hooks_installed.load()) return;
+  if (!g_tsfn) {
+    LOGI("[napi] try_install_subwindow_hooks(%{public}s): TSFN not ready yet", from);
+    return;
+  }
+  if (!g_rc.inited.load()) {
+    LOGI("[napi] try_install_subwindow_hooks(%{public}s): blender not inited yet", from);
+    return;
+  }
+  if (!g_blender2.SetSubWindowHooks) {
+    LOGE("[napi] try_install_subwindow_hooks(%{public}s): SetSubWindowHooks symbol missing", from);
+    return;
+  }
+  bool expected = false;
+  if (!g_hooks_installed.compare_exchange_strong(expected, true)) return;
+  LOGI("[napi] installing SubWindow hooks (from=%{public}s)", from);
+  g_blender2.SetSubWindowHooks(host_request_create, host_request_destroy);
+}
 
 // ─────────────── NAPI 导出 ───────────────
 static napi_value SetDatafilesPath(napi_env env, napi_callback_info info) {
@@ -374,28 +507,93 @@ static napi_value SetPythonHome(napi_env env, napi_callback_info info) {
     return nullptr;
 }
 
+/* ArkTS 侧调: registerSubWindowCallback(callback: (kind,id,w,h,title)=>void) */
+static napi_value RegisterSubWindowCallback(napi_env env, napi_callback_info info)
+{
+  size_t argc = 1; napi_value argv[1];
+  napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+
+  napi_value name;
+  napi_create_string_utf8(env, "SubWindowTSFn", NAPI_AUTO_LENGTH, &name);
+  napi_status s = napi_create_threadsafe_function(env, argv[0], nullptr, name,
+                                                  0, 1, nullptr, nullptr, nullptr,
+                                                  call_js_from_tsfn, &g_tsfn);
+  LOGI("[napi] RegisterSubWindowCallback: napi_create_threadsafe_function=%{public}d g_tsfn=%{public}p",
+       (int)s, (void*)g_tsfn);
+  napi_unref_threadsafe_function(env, g_tsfn);
+
+  /* 现在告诉 Blender: 我(napi 层)可以处理子窗口请求了 */
+  try_install_subwindow_hooks("RegisterSubWindowCallback");
+  return nullptr;
+}
+
+/* ArkTS 侧在子 XComponent onLoad 时,把它的 xcomponentId 字符串传下来,
+ * napi 侧根据 exports 属性拿到 OH_NativeXComponent*,和 blender window id 绑定 */
+static napi_value BindSubXComponent(napi_env env, napi_callback_info info)
+{
+  size_t argc = 2; napi_value argv[2];
+  napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+
+  /* argv[0] = XComponent 对象(等价于 exports 的 OH_NATIVE_XCOMPONENT_OBJ),
+   *          由 ArkTS 端从 XComponent Controller 拿到,通过 module 导出的
+   *          方式暴露给 napi.
+   * 更简单可靠的做法:让 ArkTS 传 window_id,然后 napi 层利用 module 全局
+   *          "最新一次 NapiInit 拿到的 nx"来匹配。
+   *
+   * 这里演示"通过属性名字符串"的路线: */
+  int32_t window_id = 0;
+  napi_get_value_int32(env, argv[1], &window_id);
+
+  OH_NativeXComponent *nx = nullptr;
+  napi_status st = napi_unwrap(env, argv[0], (void **)&nx);
+  if (st != napi_ok || !nx) {
+    LOGE("[BindSubXComponent] napi_unwrap failed");
+    return nullptr;
+  }
+  xcomp_bind(nx, window_id);
+  OH_NativeXComponent_RegisterCallback(nx, &g_common_cbk);
+  OH_NativeXComponent_RegisterMouseEventCallback(nx, &g_common_mouse_cbk);
+  LOGI("[BindSubXComponent] bound nx=%{public}p id=%{public}d", (void*)nx, window_id);
+  return nullptr;
+}
+
 EXTERN_C_START
-static napi_value NapiInit(napi_env env, napi_value exports) {
-    napi_property_descriptor desc[] = {
-        { "setDatafilesPath",    nullptr, SetDatafilesPath,    nullptr, nullptr, nullptr, napi_default, nullptr },
-        { "notifyDatafilesReady",nullptr, NotifyDatafilesReady,nullptr, nullptr, nullptr, napi_default, nullptr },
-        { "setPythonHome", nullptr, SetPythonHome, nullptr, nullptr, nullptr, napi_default, nullptr },
-        { "sendKeyEvent", nullptr, SendKeyEvent, nullptr, nullptr, nullptr, napi_default, nullptr },
-        { "isBlenderReady", nullptr, IsBlenderReady, nullptr, nullptr, nullptr, napi_default, nullptr },
-    };
-    napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
-    napi_value xcompObj;
-    napi_get_named_property(env, exports, OH_NATIVE_XCOMPONENT_OBJ, &xcompObj);
-    OH_NativeXComponent* nx = nullptr;
-    napi_unwrap(env, xcompObj, (void**)&nx);
-    if (nx) {
-        OH_NativeXComponent_RegisterCallback(nx, &g_cbk);
-        OH_NativeXComponent_RegisterMouseEventCallback(nx, &g_mouseCbk);  // ★ 新增
-        LOGI("XComponent callback registered.");
-    } else {
-        LOGE("napi_unwrap XComponent FAIL");
+static napi_value NapiInit(napi_env env, napi_value exports)
+{
+  napi_property_descriptor desc[] = {
+    { "setDatafilesPath",       nullptr, SetDatafilesPath,        nullptr, nullptr, nullptr, napi_default, nullptr },
+    { "notifyDatafilesReady",   nullptr, NotifyDatafilesReady,    nullptr, nullptr, nullptr, napi_default, nullptr },
+    { "setPythonHome",          nullptr, SetPythonHome,           nullptr, nullptr, nullptr, napi_default, nullptr },
+    { "sendKeyEvent",           nullptr, SendKeyEvent,            nullptr, nullptr, nullptr, napi_default, nullptr },
+    { "isBlenderReady",         nullptr, IsBlenderReady,          nullptr, nullptr, nullptr, napi_default, nullptr },
+    { "registerSubWindowCallback", nullptr, RegisterSubWindowCallback, nullptr, nullptr, nullptr, napi_default, nullptr },
+    { "sendKeyEventW",          nullptr, SendKeyEventW,           nullptr, nullptr, nullptr, napi_default, nullptr },
+  };
+  napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
+
+  napi_value xcompObj;
+  if (napi_get_named_property(env, exports, OH_NATIVE_XCOMPONENT_OBJ, &xcompObj) == napi_ok) {
+    OH_NativeXComponent *nx = nullptr;
+    if (napi_unwrap(env, xcompObj, (void **)&nx) == napi_ok && nx) {
+      /* 用 id 字符串识别是主 XComponent 还是子 XComponent */
+      char id_buf[128] = {0};
+      uint64_t id_len = sizeof(id_buf);
+      OH_NativeXComponent_GetXComponentId(nx, id_buf, &id_len);
+      int window_id = 0;
+      if (strncmp(id_buf, "blender_sub_", 12) == 0) {
+        window_id = atoi(id_buf + 12);
+      } else {
+        window_id = 0;  /* blender_canvas 或其他 -> 主窗口 */
+      }
+      xcomp_bind(nx, window_id);
+      OH_NativeXComponent_RegisterCallback(nx, &g_common_cbk);
+      OH_NativeXComponent_RegisterMouseEventCallback(nx, &g_common_mouse_cbk);
+      LOGI("[NapiInit] XComponent id=%{public}s -> window_id=%{public}d", id_buf, window_id);
+      LOGI("[NapiInit] fired, xcomp id=%{public}s -> window_id=%{public}d", id_buf, window_id);
+
     }
-    return exports;
+  }
+  return exports;
 }
 EXTERN_C_END
 

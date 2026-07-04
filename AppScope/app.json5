@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "com.suwan.blenderohos",
     "vendor": "example",
-    "versionCode": 1000000,
-    "versionName": "1.0.0",
+    "versionCode": 1000003,
+    "versionName": "4.5.9.3",
     "buildVersion": "1",
     "icon": "$media:layered_image",
     "label": "$string:app_name"

@@ -6,7 +6,7 @@ import testNapi from 'libentry.so';
 import EntryAbility from '../entryability/EntryAbility';
 
 const DOMAIN = 0x0000;
-const TAG = 'BlenderIndex';
+const TAG = 'BlenderOHOS_Index';
 
 const POLL_INTERVAL_MS = 100;
 const MAX_WAIT_MS = 60000;
@@ -33,7 +33,22 @@ struct Index {
   private surfaceCreated: boolean = false;
 
   aboutToAppear(): void {
-    hilog.info(DOMAIN, TAG, 'aboutToAppear: start polling for datafiles');
+    hilog.info(DOMAIN, TAG, 'aboutToAppear: register sub-window callback');
+    // 把 SubWindow 回调注册给 napi
+    try {
+      testNapi.registerSubWindowCallback(
+        (kind: number, id: number, w: number, h: number, title: string) => {
+          hilog.info(DOMAIN, TAG, `SubWinReq kind=${kind} id=${id} ${w}x${h} title=${title}`);
+          if (kind === 0) {
+            EntryAbility.createBlenderSubWindow(id, w, h, title);
+          } else if (kind === 1) {
+            EntryAbility.destroyBlenderSubWindow(id);
+          }
+        }
+      );
+    } catch (e) {
+      hilog.error(DOMAIN, TAG, 'registerSubWindowCallback failed');
+    }
     this.startPolling();
   }
 
@@ -149,7 +164,7 @@ struct Index {
   }
   build() {
     Stack({ alignContent: Alignment.Center }) {
-      // ── 主渲染画布 ──
+      // 主 XComponent (id 字符串 = "blender_canvas",napi 侧当作 window_id=0)
       XComponent({
         id: 'blender_canvas',
         type: XComponentType.SURFACE,
@@ -164,6 +179,7 @@ struct Index {
         .onDestroy(() => {
           hilog.info(DOMAIN, TAG, 'XComponent onDestroy');
         })
+
       // ── 启动图覆盖层 (只在未完成时显示) ──
       if (this.phase !== SplashPhase.Done) {
         Stack({ alignContent: Alignment.BottomStart }) {
@@ -196,11 +212,8 @@ struct Index {
     .onKeyEvent((event: KeyEvent) => {
       if (event.type === KeyType.Down || event.type === KeyType.Up) {
         const action = event.type === KeyType.Down ? 1 : 0;
-        (testNapi).sendKeyEvent(action, event.keyCode, event.metaKey);
-        hilog.debug(DOMAIN, TAG,
-          `KeyEvent: type=${event.type} code=${event.keyCode} meta=${event.metaKey}`);
+        testNapi.sendKeyEventW(0, action, event.keyCode, event.metaKey);  // 主窗口 id=0
       }
-      // 返回 true 表示消费事件，不再向上传递
       return true;
     })
   }

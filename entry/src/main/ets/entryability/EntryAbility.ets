@@ -7,7 +7,7 @@ import fs from '@ohos.file.fs';
 import { resourceManager } from '@kit.LocalizationKit';
 
 const DOMAIN = 0x0000;
-const TAG = 'EntryAbility';
+const TAG = 'BlenderOHOS_EA';
 
 /**
  * 手动可靠的递归创建目录树
@@ -127,16 +127,27 @@ export default class EntryAbility extends UIAbility {
   static datafilesDestPath: string = '';
   static datafilesReady: boolean = false;
   static filesDir: string = '';          // ← 新增
+  // ★ 新增:主窗口引用 + 子窗口注册表
+  public static mainWindow: window.Window | undefined = undefined;
+  private static subWindows: Map<number, window.Window> = new Map();
+  private static destroying: Set<number> = new Set();   // 防止双向递归销毁
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {}
   onDestroy(): void {}
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
     windowStage.loadContent('pages/Index', (err) => {
-      if (err.code) return;
-      EntryAbility.filesDir = this.context.filesDir;  // ← 新增
-      this.prepareBlenderDatafiles();
+      if (err.code) { /* 保留你现有错误处理 */ return; }
+      // 保存主窗口
+      try {
+        EntryAbility.mainWindow = windowStage.getMainWindowSync();
+        hilog.info(0x0000, 'EntryAbility', 'main window captured');
+      } catch (e) {
+        hilog.error(0x0000, 'EntryAbility', 'getMainWindowSync failed');
+      }
     });
+    EntryAbility.filesDir = this.context.filesDir;
+    this.prepareBlenderDatafiles();
   }
 
   private async prepareBlenderDatafiles(): Promise<void> {
@@ -176,4 +187,75 @@ export default class EntryAbility extends UIAbility {
   onWindowStageDestroy(): void {}
   onForeground(): void {}
   onBackground(): void {}
+
+  /**
+   * 由 Index.ets 的 registerSubWindowCallback 触发。
+   */
+  public static createBlenderSubWindow(id: number, w: number, h: number, title: string): void {
+    hilog.info(0x0000, 'EntryAbility', `createBlenderSubWindow id=${id} ${w}x${h}`);
+    const parent = EntryAbility.mainWindow;
+    if (!parent) {
+      hilog.error(0x0000, 'EntryAbility', 'main window not ready');
+      return;
+    }
+
+    // 把 id 塞进 AppStorage 供 SubWindowPage 读取
+    AppStorage.setOrCreate('pendingSubWinId', id);
+
+    const options: window.SubWindowOptions = {
+      title: title && title.length > 0 ? title : `Blender ${id}`,
+      decorEnabled: true,
+      isModal: false,
+      maximizeSupported: true,
+    };
+
+    parent.createSubWindowWithOptions(`blender_sub_${id}`, options)
+      .then((subWin: window.Window) => {
+        EntryAbility.subWindows.set(id, subWin);
+
+        subWin.setUIContent('pages/SubWindowPage', (err) => {
+          if (err.code) {
+            hilog.error(0x0000, 'EntryAbility', `setUIContent err ${JSON.stringify(err)}`);
+            return;
+          }
+          try {
+            subWin.resize(w, h);
+          } catch (e) { /* ignore */ }
+          subWin.showWindow().catch((e: BusinessError) => {
+            hilog.error(0x0000, 'EntryAbility', `showWindow err ${e.message}`);
+          });
+        });
+
+        // 用户点标题栏 × 关闭时
+        subWin.on('subWindowClose', () => {
+          hilog.info(0x0000, 'EntryAbility', `subWindowClose id=${id}`);
+          EntryAbility.subWindows.delete(id);
+          // 返回 false 允许关闭;XComponent 销毁会走 OnSurfaceDestroyed -> native 侧
+          return false;
+        });
+      })
+      .catch((err: BusinessError) => {
+        hilog.error(0x0000, 'EntryAbility',
+          `createSubWindowWithOptions err ${err.code} ${err.message}`);
+      });
+  }
+
+  /**
+   * 由 native 侧通过 registerSubWindowCallback(kind=1) 触发。
+   * 也可能是用户已经从标题栏关掉了,此时是幂等 no-op。
+   */
+  public static destroyBlenderSubWindow(id: number): void {
+    if (EntryAbility.destroying.has(id)) return;   // 防重入
+    const win = EntryAbility.subWindows.get(id);
+    if (!win) return;
+    EntryAbility.destroying.add(id);
+    EntryAbility.subWindows.delete(id);
+    win.destroyWindow()
+      .catch((e: BusinessError) => {
+        hilog.error(0x0000, 'EntryAbility', `destroySubWindow err ${e.message}`);
+      })
+      .finally(() => {
+        EntryAbility.destroying.delete(id);
+      });
+  }
 }
