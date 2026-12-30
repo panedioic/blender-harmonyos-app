@@ -104,18 +104,13 @@ async function copyRawfileFile(
     // 类型断言为 Uint8Array
     const uint8Buf = await rm.getRawFileContent(rawPath) as Uint8Array;
 
-    let file: fs.File | null = null;
+    const file: fs.File = await fs.open(destPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
     try {
-      file = fs.openSync(destPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
-      // ⚠️ 极其关键：必须提取 .buffer (类型为 ArrayBuffer) 给系统底层的 writeSync
-      const arrayBuffer = uint8Buf.buffer;
-      fs.writeSync(file.fd, arrayBuffer);
+      await fs.write(file.fd, uint8Buf.buffer);
     } finally {
-      if (file) {
-        try {
-          fs.closeSync(file);
-        } catch (_) {}
-      }
+      try {
+        await fs.close(file);
+      } catch (_) {}
     }
   } catch (e) {
     hilog.error(DOMAIN, TAG, `copyRawfileFile error - path: ${rawPath}, msg: ${e?.message ?? JSON.stringify(e)}`);
